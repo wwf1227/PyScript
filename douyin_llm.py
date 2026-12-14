@@ -1,9 +1,13 @@
+import argparse
 from concurrent.futures import ThreadPoolExecutor
+from copy import copy
+from datetime import datetime
 import json
 import os
 import re
 import time
 import cv2
+import openpyxl
 import requests
 
 
@@ -426,29 +430,332 @@ class DouyinHybridExtractor:
         )
         return structured_data, excel_row
 
+    # ==================== 5. 批量处理文件夹并写入 jiudian.xlsx ====================
+    EXCEL_COLUMNS = [
+        "批次",
+        "抓取时间",
+        "酒店名称",
+        "平台分类",
+        "产品分类",
+        "产品名称",
+        "房型名称",
+        "间夜",
+        "是否可分次预约",
+        "是否含早",
+        "划线价",
+        "优惠金额",
+        "优惠折扣",
+        "优惠后金额",
+        "销量",
+        "套餐内容",
+        "图片路径",
+    ]
+
+    @staticmethod
+    def _natural_sort_key(path: str):
+        parts = re.split(r"(\d+)", path)
+        return [int(p) if p.isdigit() else p.lower() for p in parts]
+
+    @staticmethod
+    def _parse_batch_date(batch_name: str):
+        try:
+            return datetime.strptime(batch_name, "%Y%m%d")
+        except ValueError:
+            return batch_name
+
+    def collect_images(self, folder_path: str) -> list:
+        exts = {".png", ".jpg", ".jpeg", ".webp"}
+        img_paths = []
+        for root, _, files in os.walk(folder_path):
+            for fname in files:
+                if fname.startswith("."):
+                    continue
+                if os.path.splitext(fname)[1].lower() in exts:
+                    img_paths.append(os.path.join(root, fname))
+        img_paths.sort(key=self._natural_sort_key)
+        return img_paths
+
+    def process_folder_to_excel(
+        self,
+        folder_path: str,
+        excel_path: str = None,
+        sheet_name: str = "交付数据",
+        platform: str = "抖音",
+        category: str = "房券",
+    ) -> dict:
+        norm_folder = os.path.normpath(folder_path)
+        batch_name = os.path.basename(norm_folder)
+        crawl_time = self._parse_batch_date(batch_name)
+
+        if excel_path is None:
+            excel_path = os.path.join(norm_folder, "jiudian.xlsx")
+
+        img_paths = self.collect_images(norm_folder)
+        if not img_paths:
+            raise FileNotFoundError(f"未在目录中找到图片: {norm_folder}")
+
+        if os.path.exists(excel_path):
+            wb = openpyxl.load_workbook(excel_path)
+            ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+        else:
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            ws.title = sheet_name
+            ws.append(self.EXCEL_COLUMNS)
+
+        headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+        for col_name in self.EXCEL_COLUMNS:
+            if col_name not in headers:
+                new_col_idx = len(headers) + 1
+                hdr_cell = ws.cell(1, new_col_idx, value=col_name)
+                if new_col_idx > 1:
+                    prev_hdr = ws.cell(1, new_col_idx - 1)
+                    if prev_hdr.has_style:
+                        hdr_cell.font = copy(prev_hdr.font)
+                        hdr_cell.alignment = copy(prev_hdr.alignment)
+                        hdr_cell.border = copy(prev_hdr.border)
+                        hdr_cell.fill = copy(prev_hdr.fill)
+                headers.append(col_name)
+
+        # 若表格中已存在同批次数据，先清理再重写，避免重复运行产生重复行
+        if "批次" in headers:
+            batch_col_idx = headers.index("批次") + 1
+            for r in range(ws.max_row, 1, -1):
+                if str(ws.cell(r, batch_col_idx).value or "").strip() == batch_name:
+                    ws.delete_rows(r, 1)
+
+        template_row_idx = 2 if ws.max_row >= 2 else None
+
+        success_count = 0
+        failed_files = []
+
+        for idx, img_path in enumerate(img_paths, start=1):
+            rel_path = os.path.relpath(img_path, norm_folder)
+            parent_dir = os.path.basename(os.path.dirname(img_path))
+            fallback_hotel = parent_dir if os.path.dirname(img_path) != norm_folder else None
+            print(f"\n[{idx}/{len(img_paths)}] 正在处理: {rel_path}")
+
+            try:
+                _, excel_row = self.process_image(img_path)
+            except Exception as exc:
+                print(f"处理失败 [{rel_path}]: {exc}")
+                failed_files.append((rel_path, str(exc)))
+                continue
+
+            row_data = {
+                "批次": batch_name,
+                "抓取时间": crawl_time,
+                "平台分类": platform,
+                "产品分类": category,
+                "图片路径": img_path,
+                **excel_row,
+            }
+            if not row_data.get("酒店名称") and fallback_hotel:
+                row_data["酒店名称"] = fallback_hotel
+
+            target_row = ws.max_row + 1
+            for col_idx, col_name in enumerate(headers, start=1):
+                cell = ws.cell(target_row, col_idx, value=row_data.get(col_name))
+                if template_row_idx is not None:
+                    tpl_cell = ws.cell(template_row_idx, col_idx)
+                    if tpl_cell.has_style:
+                        cell.font = copy(tpl_cell.font)
+                        cell.alignment = copy(tpl_cell.alignment)
+                        cell.number_format = tpl_cell.number_format
+                        cell.border = copy(tpl_cell.border)
+                        cell.fill = copy(tpl_cell.fill)
+
+            success_count += 1
+
+        wb.save(excel_path)
+        validation_issues = self.validate_excel(
+            excel_path, sheet_name=sheet_name, batch_name=batch_name
+        )
+        summary = {
+            "batch": batch_name,
+            "total": len(img_paths),
+            "success": success_count,
+            "failed": failed_files,
+            "excel_path": excel_path,
+            "validation_issues": validation_issues,
+        }
+        print(
+            f"\n全部完成！批次: {batch_name} | 成功: {success_count}/{len(img_paths)} | 写入表格: {excel_path}"
+        )
+        if failed_files:
+            print(f"失败列表: {failed_files}")
+        return summary
+
+    def validate_excel(
+        self,
+        excel_path: str,
+        sheet_name: str = "交付数据",
+        batch_name: str = None,
+    ) -> list:
+        """校验表格数据，识别缺失、价格异常、字段错位等可疑记录并提示人工复核"""
+        wb = openpyxl.load_workbook(excel_path, data_only=True)
+        ws = wb[sheet_name] if sheet_name in wb.sheetnames else wb.active
+        headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+        col_idx = {name: i for i, name in enumerate(headers) if name}
+
+        issues = []
+        checked_rows = 0
+
+        for r in range(2, ws.max_row + 1):
+            row_vals = [ws.cell(r, c).value for c in range(1, ws.max_column + 1)]
+            if all(v is None or str(v).strip() == "" for v in row_vals):
+                continue
+
+            get = lambda k: row_vals[col_idx[k]] if k in col_idx else None
+            row_batch = str(get("批次") or "").strip()
+            if batch_name and row_batch != str(batch_name):
+                continue
+
+            checked_rows += 1
+            reasons = []
+
+            hotel = str(get("酒店名称") or "").strip()
+            product = str(get("产品名称") or "").strip()
+            room_name = str(get("房型名称") or "").strip()
+            nights_str = str(get("间夜") or "").strip()
+            notice = str(get("是否可分次预约") or "").strip()
+            has_bf = str(get("是否含早") or "").strip()
+            orig_price = get("划线价")
+            disc_amt = get("优惠金额")
+            disc_rate = get("优惠折扣")
+            curr_price = get("优惠后金额")
+            sales = str(get("销量") or "").strip()
+            content = str(get("套餐内容") or "").strip()
+
+            # 1. 必填项缺失
+            for field_name, val in [
+                ("酒店名称", hotel),
+                ("产品名称", product),
+                ("房型名称", room_name),
+                ("间夜", nights_str),
+                ("是否含早", has_bf),
+                ("套餐内容", content),
+            ]:
+                if not val:
+                    reasons.append(f"{field_name}为空")
+
+            # 2. 价格与折扣校验
+            if curr_price is None or not isinstance(curr_price, (int, float)):
+                reasons.append("优惠后金额缺失或非数字")
+            elif curr_price <= 0:
+                reasons.append(f"优惠后金额异常({curr_price})")
+            elif curr_price < 50:
+                reasons.append(f"优惠后金额过低({curr_price})，疑似OCR粘连或截断")
+
+            if orig_price is None or not isinstance(orig_price, (int, float)):
+                reasons.append("划线价缺失")
+            elif orig_price <= 0:
+                reasons.append(f"划线价异常({orig_price})")
+
+            if (
+                isinstance(curr_price, (int, float))
+                and isinstance(orig_price, (int, float))
+                and orig_price > 0
+            ):
+                if curr_price > orig_price:
+                    reasons.append(f"优惠后金额({curr_price})大于划线价({orig_price})")
+                if isinstance(disc_amt, (int, float)) and abs(
+                    (orig_price - disc_amt) - curr_price
+                ) > 1.0:
+                    reasons.append(
+                        f"价格算术不一致(划线价{orig_price}-优惠{disc_amt}!=现价{curr_price})"
+                    )
+
+            if disc_rate is None or not isinstance(disc_rate, (int, float)):
+                reasons.append("优惠折扣缺失")
+            elif disc_rate <= 0 or disc_rate > 10:
+                reasons.append(f"优惠折扣异常({disc_rate})")
+
+            # 3. 房型、间夜、产品名、含早一致性校验
+            if room_name and not re.search(
+                r"房|间|套|屋|居|墅|院|阁|轩|Suite|Villa", room_name, re.I
+            ):
+                reasons.append(f"房型名称疑似误提取为床型/规格({room_name})")
+
+            if nights_str:
+                m_n = re.search(r"(\d+)", nights_str)
+                if not m_n or int(m_n.group(1)) <= 0 or int(m_n.group(1)) > 10:
+                    reasons.append(f"间夜数异常({nights_str})")
+
+            if product and (len(product) < 8 or product.endswith(("|", "丨", "+"))):
+                reasons.append(f"产品名称疑似不完整({product})")
+
+            if has_bf == "是" and re.search(r"不含早|无早", f"{product} {content}"):
+                reasons.append("是否含早为'是'，但文本含'不含早/无早'")
+            elif has_bf == "否" and re.search(
+                r"含早|双早|单早|早餐", f"{product} {content}"
+            ):
+                reasons.append("是否含早为'否'，但文本含早餐关键词")
+
+            if not notice:
+                reasons.append("是否可分次预约为空")
+            if not sales:
+                reasons.append("销量为空")
+
+            if reasons:
+                issues.append(
+                    {
+                        "row": r,
+                        "batch": row_batch,
+                        "hotel": hotel,
+                        "product": product,
+                        "image_path": str(get("图片路径") or "").strip(),
+                        "reasons": reasons,
+                    }
+                )
+
+        print(f"\n=== 表格数据校验报告（共检查 {checked_rows} 行） ===")
+        if not issues:
+            print("未发现异常字段，全部通过校验。")
+        else:
+            print(f"发现 {len(issues)} 行存在可疑/异常字段，建议人工复核：")
+            for item in issues:
+                prod_preview = (
+                    item["product"][:28] + "..."
+                    if len(item["product"]) > 28
+                    else item["product"]
+                )
+                img_info = f" | 图片: {item['image_path']}" if item["image_path"] else ""
+                print(
+                    f"  - 第 {item['row']} 行 | {item['hotel']} | {prod_preview}{img_info}\n"
+                    f"    异常项: {'；'.join(item['reasons'])}"
+                )
+        return issues
+
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="抖音酒店套餐长图批量解析并写入 Excel")
+    parser.add_argument(
+        "--folder",
+        default="/Users/wwf/work/AIB/项目/直客通/20261207",
+        help="待处理图片文件夹路径（文件夹名将作为批次和抓取时间）",
+    )
+    parser.add_argument(
+        "--excel",
+        default=None,
+        help="输出 Excel 路径（默认写入 <folder>/jiudian.xlsx）",
+    )
+    parser.add_argument(
+        "--validate-only",
+        action="store_true",
+        help="仅校验现有 Excel 表格中的异常字段，不重新识别图片",
+    )
+    args = parser.parse_args()
+
     extractor = DouyinHybridExtractor(
         ocr_url="http://192.168.7.238:8981/ocrfile",
         llm_url="http://192.168.7.204:11434/v1/chat/completions",
         model_name="qwen2.5:7b",
     )
-
-    test_images = [
-        # "/Users/wwf/work/AIB/项目/直客通/20261207/广州圣丰雅高索菲特大酒店/2.png",
-        "/Users/wwf/work/AIB/项目/直客通/20261207/千岛湖明豪国际度假酒店/4.png",
-    ]
-
-    for img_path in test_images:
-        if not os.path.exists(img_path):
-            print(f"文件不存在: {img_path}")
-            continue
-
-        raw_json, excel_row = extractor.process_image(img_path)
-
-        print("\n=== 1. 结构化提取结果 ===")
-        print(json.dumps(raw_json, ensure_ascii=False, indent=2))
-
-        print("\n=== 2. 对应 Excel 表格 12 列预览 ===")
-        print(json.dumps(excel_row, ensure_ascii=False, indent=2))
-        print("-" * 60)
+    if args.validate_only:
+        norm_folder = os.path.normpath(args.folder)
+        batch_name = os.path.basename(norm_folder)
+        excel_path = args.excel or os.path.join(norm_folder, "jiudian.xlsx")
+        extractor.validate_excel(excel_path, batch_name=batch_name)
+    else:
+        extractor.process_folder_to_excel(args.folder, args.excel)
